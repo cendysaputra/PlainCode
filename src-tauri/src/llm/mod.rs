@@ -1,8 +1,11 @@
 //! Talking to the model: prompt building, streaming parsers and providers.
 
+pub mod claude;
 pub mod prompt;
 pub mod stream;
 
+#[cfg(test)]
+mod mock_server;
 
 use serde::Serialize;
 
