@@ -4,6 +4,8 @@
 #[allow(dead_code)]
 mod lang;
 #[allow(dead_code)]
+mod llm;
+#[allow(dead_code)]
 mod secrets;
 #[allow(dead_code)]
 mod settings;
