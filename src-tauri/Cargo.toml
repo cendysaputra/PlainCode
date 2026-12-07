@@ -1,0 +1,30 @@
+[package]
+name = "plaincode"
+version = "0.1.0"
+description = "Floating Windows tool that explains code line by line in plain Indonesian."
+authors = ["Cendy Saputra"]
+license = "MIT"
+repository = "https://github.com/cendysaputra/PlainCode"
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+# The `_lib` suffix keeps the library name from clashing with the binary
+# name on Windows (cargo issue #8519).
+name = "plaincode_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
