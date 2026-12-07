@@ -1,6 +1,7 @@
 //! Talking to the model: prompt building, streaming parsers and providers.
 
 pub mod claude;
+pub mod ollama;
 pub mod prompt;
 pub mod stream;
 
