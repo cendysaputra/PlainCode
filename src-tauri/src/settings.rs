@@ -52,6 +52,7 @@ impl Provider {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn id(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
