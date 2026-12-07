@@ -5,26 +5,18 @@
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::stream::LineSplitter;
-use super::{CancellationToken, ChatRequest, Chunk, LlmError, Outcome};
+use super::{body_text, pump, send, CancellationToken, ChatRequest, Chunk, LlmError, Outcome};
+
+const LABEL: &str = "Ollama";
 
 /// Context window asked of Ollama. Its default is small enough to cut off a
 /// 300-line selection plus the system prompt.
 pub const NUM_CTX: u32 = 16_384;
 /// Local models can take a while to load into memory before the first token.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// HTTP client for Ollama. Ollama runs on this machine, so skip any proxy.
-pub fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .expect("reqwest client")
-}
 
 pub fn build_body(req: &ChatRequest) -> Value {
     json!({
@@ -38,16 +30,6 @@ pub fn build_body(req: &ChatRequest) -> Value {
     })
 }
 
-fn network_error(base_url: &str, e: reqwest::Error) -> LlmError {
-    if e.is_connect() || e.is_timeout() {
-        LlmError::OllamaUnavailable {
-            url: base_url.to_string(),
-        }
-    } else {
-        LlmError::Network(e.without_url().to_string())
-    }
-}
-
 fn error_from_body(status: u16, body: &str, model: &str) -> LlmError {
     let message = serde_json::from_str::<Value>(body)
         .ok()
@@ -55,6 +37,7 @@ fn error_from_body(status: u16, body: &str, model: &str) -> LlmError {
         .unwrap_or_else(|| body.chars().take(300).collect());
     if status == 404 || message.contains("not found") {
         return LlmError::ModelNotFound {
+            provider: LABEL.into(),
             model: model.to_string(),
         };
     }
@@ -103,51 +86,37 @@ pub async fn stream(
     mut on_chunk: impl FnMut(Chunk),
 ) -> Result<Outcome, LlmError> {
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
-    let response = tokio::select! {
-        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-        r = client.post(&url).json(&build_body(req)).send() => r.map_err(|e| network_error(base_url, e))?,
-    };
+    let response = send(
+        client.post(&url).json(&build_body(req)),
+        LABEL,
+        base_url,
+        cancel,
+    )
+    .await?;
     let status = response.status();
     if !status.is_success() {
-        let body = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            t = response.text() => t.unwrap_or_default(),
-        };
+        let body = body_text(response, cancel).await?;
         return Err(error_from_body(status.as_u16(), &body, &req.model));
     }
 
     let mut lines = LineSplitter::default();
-    let mut bytes = response.bytes_stream();
     let mut outcome = None;
-    loop {
-        let next = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            n = tokio::time::timeout(IDLE_TIMEOUT, bytes.next()) => n,
-        };
-        let chunk = match next {
-            Err(_) => return Err(LlmError::Stream("Ollama tidak merespons".into())),
-            Ok(None) => break,
-            Ok(Some(Err(e))) => return Err(LlmError::Stream(e.without_url().to_string())),
-            Ok(Some(Ok(chunk))) => chunk,
-        };
-        for line in lines.push(&chunk) {
-            let (text, done) = handle_line(&line, &req.model)?;
-            if let Some(text) = text {
-                on_chunk(text);
-            }
-            if done.is_some() {
-                outcome = done;
-            }
-        }
-    }
-    if let Some(line) = lines.finish() {
-        let (text, done) = handle_line(&line, &req.model)?;
+    let mut feed = |line: &str| -> Result<(), LlmError> {
+        let (text, done) = handle_line(line, &req.model)?;
         if let Some(text) = text {
             on_chunk(text);
         }
         if done.is_some() {
             outcome = done;
         }
+        Ok(())
+    };
+    pump(response, cancel, IDLE_TIMEOUT, |bytes| {
+        lines.push(bytes).iter().try_for_each(|l| feed(l))
+    })
+    .await?;
+    if let Some(line) = lines.finish() {
+        feed(&line)?;
     }
     outcome.ok_or_else(|| LlmError::Stream("Ollama berhenti sebelum jawaban selesai".into()))
 }
@@ -158,17 +127,10 @@ pub async fn list_models(
     base_url: &str,
 ) -> Result<Vec<String>, LlmError> {
     let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
-    let response = client
-        .get(&url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| network_error(base_url, e))?;
+    let request = client.get(&url).timeout(Duration::from_secs(10));
+    let response = send(request, LABEL, base_url, &CancellationToken::new()).await?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| LlmError::Network(e.without_url().to_string()))?;
+    let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(LlmError::Api {
             status: status.as_u16(),
@@ -196,6 +158,7 @@ pub async fn list_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::local_client as client;
     use crate::llm::mock_server::{closed_port_url, serve, Reply};
 
     fn request() -> ChatRequest {
@@ -307,9 +270,15 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err, LlmError::OllamaUnavailable { url: url.clone() });
+        assert_eq!(
+            err,
+            LlmError::Unreachable {
+                provider: "Ollama".into(),
+                url: url.clone()
+            }
+        );
         let err = list_models(&client(), &url).await.unwrap_err();
-        assert_eq!(err.code(), "ollama_unavailable");
+        assert_eq!(err.code(), "unreachable");
     }
 
     #[tokio::test]

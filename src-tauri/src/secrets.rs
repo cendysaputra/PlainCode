@@ -1,19 +1,34 @@
-//! The Anthropic API key.
+//! API keys, one per provider.
 //!
 //! Order of lookup:
 //! 1. Windows Credential Manager (saved from the settings panel).
-//! 2. The `ANTHROPIC_API_KEY` environment variable.
+//! 2. The provider's environment variable, for example `OPENAI_API_KEY`.
 //!
-//! The key never goes into `settings.json`, logs or the web view. The UI only
+//! Keys never go into `settings.json`, logs or the web view. The UI only
 //! sees a masked hint such as `sk-ant-…a1b2`.
 
 use serde::Serialize;
 
-pub const ENV_VAR: &str = "ANTHROPIC_API_KEY";
+use crate::settings::Provider;
+
 #[cfg(windows)]
 const SERVICE: &str = "PlainCode";
+
+/// Environment variables checked for a provider's key, in order.
+pub fn env_vars(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &["ANTHROPIC_API_KEY"],
+        Provider::Openai => &["OPENAI_API_KEY"],
+        Provider::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        Provider::Compatible => &["PLAINCODE_COMPATIBLE_API_KEY"],
+        Provider::Ollama => &[],
+    }
+}
+
 #[cfg(windows)]
-const ACCOUNT: &str = "anthropic-api-key";
+fn account(provider: Provider) -> String {
+    format!("{}-api-key", provider.id())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,11 +41,16 @@ pub enum KeySource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyStatus {
+    pub provider: Provider,
     pub source: KeySource,
     /// Masked key, for example `sk-ant-…a1b2`. Empty when missing.
     pub hint: String,
+    /// The environment variable the key came from, or the one to use.
+    pub env_var: String,
     /// Whether this build can save a key itself (Windows only).
     pub can_store: bool,
+    /// Whether requests fail without a key.
+    pub required: bool,
 }
 
 /// Show only the start and the last four characters of a key.
@@ -50,101 +70,115 @@ pub fn mask(key: &str) -> String {
 }
 
 /// Check a key before saving it. Messages are shown in the UI.
-pub fn validate(key: &str) -> Result<String, String> {
+pub fn validate(provider: Provider, key: &str) -> Result<String, String> {
     let key = key.trim();
+    if !provider.takes_key() {
+        return Err(format!("{} tidak memakai API key.", provider.label()));
+    }
     if key.is_empty() {
         return Err("API key masih kosong.".into());
     }
     if key.chars().any(char::is_whitespace) {
         return Err("API key tidak boleh mengandung spasi.".into());
     }
-    if key.len() < 20 {
-        return Err("API key terlalu pendek. Salin ulang dari Claude Console.".into());
+    // Local OpenAI-compatible servers often accept any short token.
+    if provider.needs_key() && key.len() < 20 {
+        return Err(format!(
+            "API key terlalu pendek. Salin ulang dari halaman API key {}.",
+            provider.label()
+        ));
     }
     Ok(key.to_string())
 }
 
-fn from_env() -> Option<String> {
-    std::env::var(ENV_VAR)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+fn from_env(provider: Provider) -> Option<(String, &'static str)> {
+    env_vars(provider).iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| (v, *name))
+    })
 }
 
 #[cfg(windows)]
-fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, ACCOUNT).map_err(|e| e.to_string())
+fn entry(provider: Provider) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SERVICE, &account(provider)).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn from_store() -> Option<String> {
-    match entry().and_then(|e| e.get_password().map_err(|e| e.to_string())) {
+fn from_store(provider: Provider) -> Option<String> {
+    if !provider.takes_key() {
+        return None;
+    }
+    match entry(provider).and_then(|e| e.get_password().map_err(|e| e.to_string())) {
         Ok(key) if !key.trim().is_empty() => Some(key.trim().to_string()),
         _ => None,
     }
 }
 
 #[cfg(not(windows))]
-fn from_store() -> Option<String> {
+fn from_store(_provider: Provider) -> Option<String> {
     None
 }
 
 /// The key to use for a request, if any.
-pub fn api_key() -> Option<String> {
-    from_store().or_else(from_env)
+pub fn api_key(provider: Provider) -> Option<String> {
+    from_store(provider).or_else(|| from_env(provider).map(|(key, _)| key))
 }
 
-pub fn status() -> KeyStatus {
-    let can_store = cfg!(windows);
-    if let Some(key) = from_store() {
-        KeyStatus {
-            source: KeySource::Stored,
-            hint: mask(&key),
-            can_store,
-        }
-    } else if let Some(key) = from_env() {
-        KeyStatus {
-            source: KeySource::Env,
-            hint: mask(&key),
-            can_store,
-        }
+pub fn status(provider: Provider) -> KeyStatus {
+    let can_store = cfg!(windows) && provider.takes_key();
+    let first_env = env_vars(provider).first().copied().unwrap_or_default();
+    let (source, hint, env_var) = if let Some(key) = from_store(provider) {
+        (KeySource::Stored, mask(&key), first_env)
+    } else if let Some((key, name)) = from_env(provider) {
+        (KeySource::Env, mask(&key), name)
     } else {
-        KeyStatus {
-            source: KeySource::Missing,
-            hint: String::new(),
-            can_store,
-        }
+        (KeySource::Missing, String::new(), first_env)
+    };
+    KeyStatus {
+        provider,
+        source,
+        hint,
+        env_var: env_var.to_string(),
+        can_store,
+        required: provider.needs_key(),
     }
 }
 
 #[cfg(windows)]
-pub fn store(key: &str) -> Result<KeyStatus, String> {
-    let key = validate(key)?;
-    entry()?
+pub fn store(provider: Provider, key: &str) -> Result<KeyStatus, String> {
+    let key = validate(provider, key)?;
+    entry(provider)?
         .set_password(&key)
         .map_err(|e| format!("Gagal menyimpan ke Credential Manager: {e}"))?;
-    Ok(status())
+    Ok(status(provider))
 }
 
 #[cfg(not(windows))]
-pub fn store(key: &str) -> Result<KeyStatus, String> {
-    validate(key)?;
+pub fn store(provider: Provider, key: &str) -> Result<KeyStatus, String> {
+    validate(provider, key)?;
+    let env = env_vars(provider).first().copied().unwrap_or_default();
     Err(format!(
-        "Menyimpan key hanya didukung di Windows. Di sistem ini pakai variabel lingkungan {ENV_VAR}."
+        "Menyimpan key hanya didukung di Windows. Di sistem ini pakai variabel lingkungan {env}."
     ))
 }
 
 #[cfg(windows)]
-pub fn delete() -> Result<KeyStatus, String> {
-    match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(status()),
+pub fn delete(provider: Provider) -> Result<KeyStatus, String> {
+    if !provider.takes_key() {
+        return Ok(status(provider));
+    }
+    match entry(provider)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(status(provider)),
         Err(e) => Err(format!("Gagal menghapus key: {e}")),
     }
 }
 
 #[cfg(not(windows))]
-pub fn delete() -> Result<KeyStatus, String> {
-    Ok(status())
+pub fn delete(provider: Provider) -> Result<KeyStatus, String> {
+    Ok(status(provider))
 }
 
 #[cfg(test)]
@@ -169,22 +203,41 @@ mod tests {
 
     #[test]
     fn validate_trims_and_rejects_bad_keys() {
+        let claude = Provider::Claude;
         assert_eq!(
-            validate("  sk-ant-api03-0123456789abcdef  ").unwrap(),
+            validate(claude, "  sk-ant-api03-0123456789abcdef  ").unwrap(),
             "sk-ant-api03-0123456789abcdef"
         );
-        assert!(validate("").is_err());
-        assert!(validate("sk-ant- api03-0123456789abcdef").is_err());
-        assert!(validate("short").is_err());
+        assert!(validate(claude, "").is_err());
+        assert!(validate(claude, "sk-ant- api03-0123456789abcdef").is_err());
+        assert!(validate(claude, "short").is_err());
+        // Local servers may take any token; Ollama takes none.
+        assert_eq!(
+            validate(Provider::Compatible, "lm-studio").unwrap(),
+            "lm-studio"
+        );
+        assert!(validate(Provider::Ollama, "anything-long-enough-1234").is_err());
     }
 
     #[test]
     fn status_never_contains_the_full_key() {
-        let s = status();
-        if let Some(key) = api_key() {
-            assert!(!s.hint.contains(&key));
-        } else {
-            assert_eq!(s.source, KeySource::Missing);
+        for provider in Provider::ALL {
+            let s = status(provider);
+            if let Some(key) = api_key(provider) {
+                assert!(!s.hint.contains(&key));
+            } else {
+                assert_eq!(s.source, KeySource::Missing);
+            }
         }
+    }
+
+    #[test]
+    fn each_provider_has_its_own_env_var() {
+        assert_eq!(env_vars(Provider::Claude), ["ANTHROPIC_API_KEY"]);
+        assert_eq!(env_vars(Provider::Openai), ["OPENAI_API_KEY"]);
+        assert_eq!(env_vars(Provider::Gemini)[0], "GEMINI_API_KEY");
+        assert!(env_vars(Provider::Ollama).is_empty());
+        assert_eq!(status(Provider::Openai).env_var, "OPENAI_API_KEY");
+        assert!(!status(Provider::Compatible).required);
     }
 }

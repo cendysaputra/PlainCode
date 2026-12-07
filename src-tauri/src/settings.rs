@@ -1,6 +1,6 @@
 //! User settings, stored as `settings.json` in the app config folder.
 //!
-//! The API key is never stored here. See `secrets.rs`.
+//! API keys are never stored here. See `secrets.rs`.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -9,17 +9,68 @@ use std::path::{Path, PathBuf};
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const DEFAULT_OPENAI_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 pub const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 pub const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+E";
 
-/// Which model answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Which service answers. Each one has its own model, address and key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
+    /// Anthropic Claude (Messages API).
     #[default]
     Claude,
+    /// OpenAI (Chat Completions API).
+    Openai,
+    /// Google Gemini API.
+    Gemini,
+    /// Any OpenAI-compatible server: OpenRouter, Groq, LM Studio, vLLM, …
+    Compatible,
+    /// Ollama on this computer, through its own API.
     Ollama,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 5] = [
+        Provider::Claude,
+        Provider::Openai,
+        Provider::Gemini,
+        Provider::Compatible,
+        Provider::Ollama,
+    ];
+
+    /// Name shown to the user.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Openai => "OpenAI",
+            Provider::Gemini => "Gemini",
+            Provider::Compatible => "server OpenAI-compatible",
+            Provider::Ollama => "Ollama",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Openai => "openai",
+            Provider::Gemini => "gemini",
+            Provider::Compatible => "compatible",
+            Provider::Ollama => "ollama",
+        }
+    }
+
+    /// Whether the provider needs an API key at all.
+    pub fn needs_key(self) -> bool {
+        matches!(self, Provider::Claude | Provider::Openai | Provider::Gemini)
+    }
+
+    /// Whether the provider can take a key (optional for compatible servers).
+    pub fn takes_key(self) -> bool {
+        self != Provider::Ollama
+    }
 }
 
 /// How detailed the explanation is.
@@ -53,12 +104,27 @@ impl Effort {
     }
 }
 
+/// Where and what to call for one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub provider: Provider,
+    pub base_url: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub provider: Provider,
     pub claude_model: String,
     pub effort: Effort,
+    pub openai_url: String,
+    pub openai_model: String,
+    pub gemini_url: String,
+    pub gemini_model: String,
+    /// Base URL of an OpenAI-compatible server, ending in `/v1` or similar.
+    pub compatible_url: String,
+    pub compatible_model: String,
     pub ollama_url: String,
     pub ollama_model: String,
     pub level: Level,
@@ -76,6 +142,15 @@ impl Default for Settings {
             provider: Provider::Claude,
             claude_model: DEFAULT_CLAUDE_MODEL.to_string(),
             effort: Effort::Medium,
+            openai_url: DEFAULT_OPENAI_URL.to_string(),
+            // No default model for OpenAI, Gemini and compatible servers:
+            // names change often, so the user picks one from the list the
+            // provider returns.
+            openai_model: String::new(),
+            gemini_url: DEFAULT_GEMINI_URL.to_string(),
+            gemini_model: String::new(),
+            compatible_url: String::new(),
+            compatible_model: String::new(),
             ollama_url: DEFAULT_OLLAMA_URL.to_string(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_string(),
             level: Level::Beginner,
@@ -85,6 +160,10 @@ impl Default for Settings {
             follow_cursor: true,
         }
     }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 impl Settings {
@@ -99,28 +178,84 @@ impl Settings {
                 trimmed.to_string()
             }
         };
+        let url =
+            |value: &str, fallback: &str| fill(value, fallback).trim_end_matches('/').to_string();
         self.claude_model = fill(&self.claude_model, &defaults.claude_model);
+        self.openai_url = url(&self.openai_url, &defaults.openai_url);
+        self.openai_model = self.openai_model.trim().to_string();
+        self.gemini_url = url(&self.gemini_url, &defaults.gemini_url);
+        // Gemini lists models as "models/<name>"; keep only the name.
+        self.gemini_model = self
+            .gemini_model
+            .trim()
+            .trim_start_matches("models/")
+            .to_string();
+        self.compatible_url = url(&self.compatible_url, "");
+        self.compatible_model = self.compatible_model.trim().to_string();
+        self.ollama_url = url(&self.ollama_url, &defaults.ollama_url);
         self.ollama_model = fill(&self.ollama_model, &defaults.ollama_model);
         self.hotkey = fill(&self.hotkey, &defaults.hotkey);
-        self.ollama_url = fill(&self.ollama_url, &defaults.ollama_url)
-            .trim_end_matches('/')
-            .to_string();
         self
+    }
+
+    /// Address and model for a provider.
+    pub fn endpoint(&self, provider: Provider) -> Endpoint {
+        let (base_url, model) = match provider {
+            Provider::Claude => (String::new(), &self.claude_model),
+            Provider::Openai => (self.openai_url.clone(), &self.openai_model),
+            Provider::Gemini => (self.gemini_url.clone(), &self.gemini_model),
+            Provider::Compatible => (self.compatible_url.clone(), &self.compatible_model),
+            Provider::Ollama => (self.ollama_url.clone(), &self.ollama_model),
+        };
+        Endpoint {
+            provider,
+            base_url,
+            model: model.clone(),
+        }
     }
 
     /// Check values that would make a request fail later.
     /// Messages are in Indonesian because they are shown in the UI.
     pub fn validate(&self) -> Result<(), String> {
-        if !(self.ollama_url.starts_with("http://") || self.ollama_url.starts_with("https://")) {
-            return Err("Alamat Ollama harus diawali http:// atau https://".into());
+        let urls = [
+            ("OpenAI", &self.openai_url),
+            ("Gemini", &self.gemini_url),
+            ("server OpenAI-compatible", &self.compatible_url),
+            ("Ollama", &self.ollama_url),
+        ];
+        for (name, url) in urls {
+            if !url.is_empty() && !is_http_url(url) {
+                return Err(format!("Alamat {name} harus diawali http:// atau https://"));
+            }
         }
-        if self.claude_model.chars().any(char::is_whitespace) {
-            return Err("Nama model Claude tidak boleh mengandung spasi.".into());
-        }
-        if self.ollama_model.chars().any(char::is_whitespace) {
-            return Err("Nama model Ollama tidak boleh mengandung spasi.".into());
+        let models = [
+            ("Claude", &self.claude_model),
+            ("OpenAI", &self.openai_model),
+            ("Gemini", &self.gemini_model),
+            ("server OpenAI-compatible", &self.compatible_model),
+            ("Ollama", &self.ollama_model),
+        ];
+        for (name, model) in models {
+            if model.chars().any(char::is_whitespace) {
+                return Err(format!("Nama model {name} tidak boleh mengandung spasi."));
+            }
         }
         Ok(())
+    }
+
+    /// Check that the chosen provider has what a request needs.
+    pub fn ready_for(&self, provider: Provider) -> Result<Endpoint, String> {
+        let endpoint = self.endpoint(provider);
+        if provider == Provider::Compatible && endpoint.base_url.is_empty() {
+            return Err("Isi dulu alamat server OpenAI-compatible di Pengaturan (contoh: http://localhost:1234/v1).".into());
+        }
+        if endpoint.model.is_empty() {
+            return Err(format!(
+                "Pilih dulu model {} di Pengaturan.",
+                provider.label()
+            ));
+        }
+        Ok(endpoint)
     }
 }
 
@@ -223,6 +358,60 @@ mod tests {
             ..Settings::default()
         };
         assert!(bad_model.validate().is_err());
+
+        let bad_compatible = Settings {
+            compatible_url: "localhost:1234/v1".into(),
+            ..Settings::default()
+        };
+        assert!(bad_compatible
+            .validate()
+            .unwrap_err()
+            .contains("OpenAI-compatible"));
+    }
+
+    #[test]
+    fn providers_have_their_own_endpoint_and_model() {
+        let s = Settings {
+            openai_model: "model-a".into(),
+            compatible_url: "http://localhost:1234/v1".into(),
+            compatible_model: "local-model".into(),
+            ..Settings::default()
+        };
+        assert_eq!(s.endpoint(Provider::Openai).base_url, DEFAULT_OPENAI_URL);
+        assert_eq!(s.endpoint(Provider::Openai).model, "model-a");
+        assert_eq!(s.endpoint(Provider::Ollama).model, DEFAULT_OLLAMA_MODEL);
+        assert!(s.ready_for(Provider::Compatible).is_ok());
+        assert!(s.ready_for(Provider::Claude).is_ok());
+        let err = s.ready_for(Provider::Gemini).unwrap_err();
+        assert!(err.contains("Gemini"), "{err}");
+        let empty = Settings::default();
+        assert!(empty
+            .ready_for(Provider::Compatible)
+            .unwrap_err()
+            .contains("alamat"));
+    }
+
+    #[test]
+    fn provider_ids_match_serde_names() {
+        for p in Provider::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), p.id());
+        }
+        assert!(Provider::Claude.needs_key());
+        assert!(!Provider::Compatible.needs_key());
+        assert!(Provider::Compatible.takes_key());
+        assert!(!Provider::Ollama.takes_key());
+    }
+
+    #[test]
+    fn gemini_model_prefix_is_removed() {
+        let s = Settings {
+            gemini_model: " models/some-model ".into(),
+            compatible_url: "http://localhost:1234/v1/".into(),
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(s.gemini_model, "some-model");
+        assert_eq!(s.compatible_url, "http://localhost:1234/v1");
     }
 
     #[test]

@@ -5,14 +5,15 @@
 
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::stream::{SseEvent, SseParser};
-use super::{CancellationToken, ChatRequest, Chunk, LlmError, Outcome};
+use super::{body_text, pump, send, CancellationToken, ChatRequest, Chunk, LlmError, Outcome};
 use crate::settings::Effort;
 
 pub const API_URL: &str = "https://api.anthropic.com/v1/messages";
+pub const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
+const LABEL: &str = "Claude";
 pub const API_VERSION: &str = "2026-10-21";
 /// Beta that lets the API retry a declined request on a fallback model.
 pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -20,15 +21,6 @@ pub const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub const MAX_TOKENS: u32 = 64_000;
 /// Give up when the server sends nothing (not even a ping) for this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// HTTP client for the Claude API (uses the system proxy if one is set).
-pub fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .user_agent(concat!("PlainCode/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("reqwest client")
-}
 
 /// Generation number of a model id like `claude-opus-5-5` (5) or
 /// `claude-sonnet-4-6` (4), if it has one.
@@ -217,40 +209,24 @@ pub async fn stream(
         builder = builder.header("anthropic-beta", FALLBACK_BETA);
     }
 
-    let response = tokio::select! {
-        _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-        r = builder.json(&body).send() => r.map_err(|e| LlmError::Network(e.without_url().to_string()))?,
-    };
-
+    let response = send(builder.json(&body), LABEL, endpoint, cancel).await?;
     let status = response.status();
     if !status.is_success() {
-        let text = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            t = response.text() => t.unwrap_or_default(),
-        };
+        let text = body_text(response, cancel).await?;
         return Err(api_error(status.as_u16(), &text));
     }
 
     let mut parser = SseParser::default();
     let mut handler = EventHandler::default();
-    let mut bytes = response.bytes_stream();
-    loop {
-        let next = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            n = tokio::time::timeout(IDLE_TIMEOUT, bytes.next()) => n,
-        };
-        let chunk = match next {
-            Err(_) => return Err(LlmError::Stream("server tidak merespons".into())),
-            Ok(None) => break,
-            Ok(Some(Err(e))) => return Err(LlmError::Stream(e.without_url().to_string())),
-            Ok(Some(Ok(chunk))) => chunk,
-        };
-        for event in parser.push(&chunk) {
+    pump(response, cancel, IDLE_TIMEOUT, |bytes| {
+        for event in parser.push(bytes) {
             if let Some(out) = handler.handle(&event)? {
                 on_chunk(out);
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
     for event in parser.finish() {
         if let Some(out) = handler.handle(&event)? {
             on_chunk(out);
@@ -259,10 +235,46 @@ pub async fn stream(
     handler.finish()
 }
 
+/// Model ids available to this API key, newest first as the API returns them.
+pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<String>, LlmError> {
+    list_models_at(client, MODELS_URL, api_key).await
+}
+
+async fn list_models_at(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, LlmError> {
+    let request = client
+        .get(url)
+        .query(&[("limit", "1000")])
+        .header("x-api-key", api_key)
+        .header("anthropic-version", API_VERSION)
+        .timeout(Duration::from_secs(20));
+    let response = send(request, LABEL, url, &CancellationToken::new()).await?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(api_error(status.as_u16(), &text));
+    }
+    let data: Value = serde_json::from_str(&text)
+        .map_err(|e| LlmError::Stream(format!("bad models JSON: {e}")))?;
+    Ok(data["data"]
+        .as_array()
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| m["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::mock_server::{closed_port_url, serve, Reply};
+    use crate::llm::remote_client as client;
 
     fn request(model: &str) -> ChatRequest {
         ChatRequest {
@@ -549,7 +561,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_refused_is_a_network_error() {
+    async fn lists_models() {
+        let body = json!({"data": [{"id": "claude-opus-5-5"}, {"id": "claude-haiku-5-5"}], "has_more": false}).to_string();
+        let (url, server) = serve(Reply::new(200, "application/json", [body])).await;
+        let models = list_models_at(&client(), &format!("{url}/v1/models"), "k")
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["claude-opus-5-5", "claude-haiku-5-5"]);
+        let req = server.await.unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/v1/models?limit=1000");
+        assert_eq!(req.header("x-api-key"), Some("k"));
+    }
+
+    #[tokio::test]
+    async fn connection_refused_is_reported() {
         let url = closed_port_url().await;
         let err = stream(
             &client(),
@@ -562,6 +588,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.code(), "network");
+        assert!(matches!(err.code(), "network" | "unreachable"), "{err:?}");
     }
 }
