@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@custom-variant dark (@media (prefers-color-scheme: dark));
+
+@theme {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --color-brand-50: #eef6ff;
+  --color-brand-100: #d9ebff;
+  --color-brand-400: #5aa2ff;
+  --color-brand-500: #2f7df6;
+  --color-brand-600: #1f63d6;
+  --color-brand-700: #1b4fab;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  @apply m-0 overflow-hidden bg-white font-sans text-[13px] text-slate-800 antialiased select-none dark:bg-slate-900 dark:text-slate-100;
+}
+
+#app {
+  @apply flex h-full flex-col;
+}
