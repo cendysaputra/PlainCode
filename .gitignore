@@ -1,0 +1,25 @@
+# Node / Vite
+node_modules/
+dist/
+*.local
+.vite/
+coverage/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+target/
+
+# Secrets and local settings (never commit API keys)
+.env
+.env.*
+!.env.example
+settings.local.json
+
+# Editors and OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
