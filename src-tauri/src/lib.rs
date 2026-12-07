@@ -2,6 +2,8 @@
 
 // The desktop glue that uses these modules comes in the next step.
 #[allow(dead_code)]
+mod lang;
+#[allow(dead_code)]
 mod secrets;
 #[allow(dead_code)]
 mod settings;
