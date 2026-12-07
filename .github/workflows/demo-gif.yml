@@ -1,0 +1,42 @@
+name: Demo GIF
+
+# Records the demo GIF from the real web UI in preview mode (no model is
+# called) and uploads it as the "demo-gif" artifact. Download it from the run
+# page and commit it as docs/demo.gif to refresh the README.
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "index.html"
+      - "public/**"
+      - "scripts/demo-gif.mjs"
+      - ".github/workflows/demo-gif.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: demo-gif-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Record demo GIF
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-noto-core
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/demo-gif.mjs demo.gif
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-gif
+          path: demo.gif
