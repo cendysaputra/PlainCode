@@ -64,7 +64,7 @@ const STAGE = `<!doctype html>
     <pre>${CODE.map((l, i) => `<div class="line" id="l${i}"><span class="ln">${i + 1}</span><span class="txt">${l}</span></div>`).join("")}</pre>
   </div>
   <div class="keys" id="keys"><span class="key">Ctrl</span>+<span class="key">Alt</span>+<span class="key">E</span></div>
-  <div class="win" id="win"><iframe id="pc" src="http://localhost:${PORT}/?speed=34"></iframe></div>
+  <div class="win" id="win"><iframe id="pc" name="pc" src="http://localhost:${PORT}/?speed=34"></iframe></div>
   <svg class="cursor" id="cursor" viewBox="0 0 24 24"><path d="M4 2l15 11-6.5 1.2L9.4 21z" fill="#fff" stroke="#111" stroke-width="1.5" stroke-linejoin="round"/></svg>
 </body></html>`;
 
@@ -100,7 +100,7 @@ try {
   const page = await context.newPage();
   await page.goto(`http://localhost:${PORT}/__blank`).catch(() => {});
   await page.setContent(STAGE, { waitUntil: "load" });
-  const frame = page.frames().find((f) => f.url().includes(`:${PORT}`));
+  const frame = page.frame("pc");
   if (!frame) throw new Error("PlainCode frame missing");
   await frame.waitForFunction(() => "plaincodeCapture" in window);
 
@@ -152,6 +152,10 @@ try {
     "-loop", "0", OUT,
   ]);
   console.log(`${OUT}: ${(statSync(OUT).size / 1024).toFixed(0)} KB`);
+} catch (err) {
+  // Shows up as an annotation on the CI run.
+  if (process.env.GITHUB_ACTIONS) console.log(`::error title=demo-gif::${String(err?.message ?? err).split("\n")[0]}`);
+  throw err;
 } finally {
   server.kill();
   rmSync(videoDir, { recursive: true, force: true });
