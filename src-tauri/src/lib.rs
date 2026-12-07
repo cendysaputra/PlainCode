@@ -1,5 +1,9 @@
 //! PlainCode: explain selected code line by line in plain Indonesian.
 
+// The desktop glue that uses these modules comes in the next step.
+#[allow(dead_code)]
+mod settings;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
